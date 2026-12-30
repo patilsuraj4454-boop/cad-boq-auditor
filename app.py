@@ -9,7 +9,12 @@ standard library:
 ``POST /api/audit`` accepts real input as JSON: ``dxf_text`` (the text
 of an ASCII DXF file) and either ``plan_text`` (lines such as
 ``Kitchen: 10x11 ft``) or ``plan_dimensions`` (a list of objects with
-``name``, ``width``, ``height`` and optional ``unit``).
+``name``, ``width``, ``height`` and optional ``unit``).  The audit
+response also carries ``anomaly_flags``: room/BOQ values that look like
+statistical outliers.  Two further endpoints expose the local models
+in ``ml_models.py`` directly: ``POST /api/anomalies`` scores supplied
+values, and ``POST /api/predict-cost`` estimates construction cost
+from area, rooms, floors, bathrooms and finish quality.
 """
 
 import json
@@ -19,6 +24,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from auditor import audit
+from ml_models import anomalies_from_audit, anomalies_from_payload, predict_cost
 
 BASE_DIR = Path(__file__).resolve().parent
 DASHBOARD = BASE_DIR / "dashboard.html"
@@ -72,10 +78,13 @@ document.getElementById("live-audit").addEventListener("click", async () => {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || response.statusText);
     const flags = data.mismatch_flags || [];
+    const anomalies = data.anomaly_flags || [];
     output.textContent = "Entities: " + JSON.stringify(data.entity_counts) +
       "\\nRooms: " + JSON.stringify(data.rooms || {}) +
       "\\nMismatch flags: " + flags.length +
-      (flags.length ? "\\n" + JSON.stringify(flags, null, 2) : "");
+      (flags.length ? "\\n" + JSON.stringify(flags, null, 2) : "") +
+      "\\nAnomaly flags: " + anomalies.length +
+      (anomalies.length ? "\\n" + JSON.stringify(anomalies, null, 2) : "");
   } catch (error) {
     output.textContent = "Error: " + error.message;
   }
@@ -106,6 +115,18 @@ def plan_dimensions_to_text(dimensions):
         unit = str(item.get("unit", "ft")).strip() or "ft"
         lines.append(f"{name}: {width:g}x{height:g} {unit}")
     return "\n".join(lines)
+
+
+def audit_with_anomalies(dxf_text, plan_text, tolerance_m=0.01,
+                         anomaly_threshold=None):
+    """Run the audit and attach robust outlier flags for its values."""
+    result = audit(dxf_text, plan_text, tolerance_m=tolerance_m)
+    if anomaly_threshold is None:
+        result["anomaly_flags"] = anomalies_from_audit(result)
+    else:
+        result["anomaly_flags"] = anomalies_from_audit(
+            result, threshold=anomaly_threshold)
+    return result
 
 
 def read_sample():
@@ -183,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "dxf_text": dxf_text,
                     "plan_text": plan_text,
-                    "audit": audit(dxf_text, plan_text),
+                    "audit": audit_with_anomalies(dxf_text, plan_text),
                 },
             )
         else:
@@ -191,11 +212,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path != "/api/audit":
+        if path not in ("/api/audit", "/api/anomalies", "/api/predict-cost"):
             self._send_json(404, {"error": "not found"})
             return
         try:
             payload = self._read_json()
+            if path == "/api/anomalies":
+                self._send_json(200, anomalies_from_payload(payload))
+                return
+            if path == "/api/predict-cost":
+                self._send_json(200, predict_cost(payload))
+                return
             dxf_text = payload.get("dxf_text", payload.get("dxf", ""))
             plan_text = payload.get("plan_text", payload.get("plan", ""))
             if payload.get("plan_dimensions") is not None:
@@ -213,11 +240,21 @@ class Handler(BaseHTTPRequestHandler):
             tolerance = float(payload.get("tolerance_m", 0.01))
             if not 0 <= tolerance <= 1:
                 raise ValueError("tolerance_m must be between 0 and 1")
+            anomaly_threshold = payload.get("anomaly_threshold")
+            if anomaly_threshold is not None:
+                anomaly_threshold = float(anomaly_threshold)
+                if not 0.5 <= anomaly_threshold <= 20:
+                    raise ValueError(
+                        "anomaly_threshold must be between 0.5 and 20")
         except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
             self._send_json(400, {"error": str(error)})
             return
-        self._send_json(200, audit(dxf_text, plan_text, tolerance_m=tolerance))
-
+        self._send_json(
+            200,
+            audit_with_anomalies(
+                dxf_text, plan_text, tolerance_m=tolerance,
+                anomaly_threshold=anomaly_threshold),
+        )
 
 def create_server(host="127.0.0.1", port=8000):
     """Create the HTTP server without starting it (used by tests)."""

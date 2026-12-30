@@ -24,6 +24,12 @@ curl http://127.0.0.1:8000/api/sample
 curl -X POST http://127.0.0.1:8000/api/audit \
   -H 'Content-Type: application/json' \
   -d '{"use_sample": true}'
+curl -X POST http://127.0.0.1:8000/api/predict-cost \
+  -H 'Content-Type: application/json' \
+  -d '{"area_sqft": 1500, "rooms": 5, "floors": 2, "bathrooms": 3, "quality": "premium"}'
+curl -X POST http://127.0.0.1:8000/api/anomalies \
+  -H 'Content-Type: application/json' \
+  -d '{"values": [10, 11, 10.5, 12, 11.5, 10.8, 95]}'
 ```
 
 For real input, send `dxf_text` with the text of an ASCII DXF file and
@@ -165,6 +171,115 @@ as a second dimension source.
    between the stated areas, and a severity rating: `minor` under a 2
    percent area spread, `moderate` under 10 percent, otherwise `major`.
 
+## Local machine-learning models
+
+`ml_models.py` adds two small statistical models, implemented from
+scratch on the standard library only (no packages, no network, no
+model files). Both are deterministic: the same input always gives
+the same output.
+
+### Dimension and quantity anomaly detection
+
+Values are scored with a robust modified z-score,
+`0.6745 * (x - median) / MAD`, where MAD is the median absolute
+deviation of the group. Median/MAD are used instead of mean/standard
+deviation because a single wild value (a room typed as 60x50 ft
+instead of 6x5, say) would drag a mean towards itself and hide.
+Values are only compared within the same metric, groups of fewer
+than four values are never flagged, and the default flagging
+threshold is a score of 3.5.
+
+Every `POST /api/audit` response now includes `anomaly_flags` next to
+`mismatch_flags`: room areas (m2), perimeters (m) and aspect ratios
+are scored as separate groups, and BOQ line quantities are grouped
+by unit so lengths are never compared with counts. Pass
+`anomaly_threshold` in the audit body to override the threshold.
+Each flag carries the item name, metric, value, unit, score, group
+median and MAD, and a plain-language reason.
+
+The same scoring is available on its own:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/anomalies \
+  -H 'Content-Type: application/json' \
+  -d '{"items": [
+        {"name": "Kitchen", "metric": "room_area", "value": 10.2, "unit": "m2"},
+        {"name": "Bedroom", "metric": "room_area", "value": 11.1, "unit": "m2"},
+        {"name": "Study",   "metric": "room_area", "value": 10.5, "unit": "m2"},
+        {"name": "Bath",    "metric": "room_area", "value": 9.8,  "unit": "m2"},
+        {"name": "Store",   "metric": "room_area", "value": 95.0, "unit": "m2"}
+      ]}'
+```
+
+The response contains `anomalies` (flagged items only), `scored`
+(every item with its score and reason), `count`, `anomaly_count` and
+the `threshold` used. Instead of `items`, the body may carry a bare
+`values` list of numbers, `plan_dimensions` (scored by floor area),
+or `boq_items` copied from an audit response.
+
+### Construction cost prediction
+
+`POST /api/predict-cost` fits a multiple linear regression from
+scratch -- normal equations solved by Gaussian elimination with
+partial pivoting, features standardised internally and coefficients
+converted back to original units -- and predicts total cost in
+rupees. Inputs:
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `area_sqft` | built-up area in square feet (required; `area` also accepted) | -- |
+| `rooms` | room count | 3 |
+| `floors` | number of floors | 1 |
+| `bathrooms` | bathroom count | 2 |
+| `quality` | finish level 1-5, or `economy` / `basic` / `standard` / `premium` / `luxury` | 3 (`standard`) |
+
+Alongside the five inputs the model uses two interaction terms,
+`area_x_quality` and `area_x_extra_floors`, because a finish upgrade
+or an extra floor costs more on a larger building. The response
+returns `predicted_cost`, `predicted_cost_per_sqft`, the exact
+`inputs` used, `features_used`, `coefficients` (including
+`intercept`, in original units, so each number reads as "rupees per
+extra unit of this feature"), and train/holdout `metrics`
+(R-squared, MAE, RMSE) under `model`.
+
+Training data is bundled in `ml_models.py` as 120 deterministic
+synthetic historical-style project records (fixed seed, generated
+from a rate-per-square-foot rule of thumb plus per-room and
+per-bathroom allowances and a few percent of noise). Every fifth
+record is held out of the fit; on that holdout the model scores
+R-squared around 0.99 with a mean absolute error around
+Rs 1.9 lakh, roughly 3 percent of a typical project cost in the
+data. For example, 1500 sq ft, 5 rooms, 2 floors, 3 bathrooms at
+premium finish predicts about Rs 41 lakh (about Rs 2,730 per sq ft).
+
+```python
+from ml_models import detect_anomalies, predict_cost
+
+flags = detect_anomalies([
+    {"name": "Kitchen", "metric": "room_area", "value": 10.2, "unit": "m2"},
+    # ... more rooms
+])
+estimate = predict_cost({"area_sqft": 1500, "quality": "premium"})
+```
+
+### Model limitations
+
+- The cost model is only as good as its training records, and the
+  bundled records are synthetic. Treat predictions as early-budget
+  ballparks, and swap in real completed-project history (same field
+  names) before quoting a client. Location, soil, structure type,
+  approvals and price escalation are not modelled.
+- A linear model cannot capture step changes (for example a lift
+  becoming mandatory above a certain height); predictions far
+  outside the training range (about 450-5200 sq ft) extrapolate the
+  straight line and should be read with care. Inputs are validated
+  to broad ranges and rejected outside them.
+- Anomaly flags are statistical, not judgement: a genuinely large
+  hall in a set of small rooms will flag, and a wrong-but-plausible
+  dimension will not. Small groups (under four values) are never
+  flagged because a median/MAD from two or three points proves
+  nothing. Flags say "check this", not "this is wrong".
+
 ## Library use
 
 ```python
@@ -198,7 +313,11 @@ Report renderers are available as `format_text_report(result)` and
 | `boq.py` | bill-of-quantities aggregation over a drawing |
 | `audit_engine.py` | room grouping, mismatch detection and severity |
 | `report.py` | plain-text and Markdown report rendering |
+| `ml_models.py` | robust anomaly scoring and linear-regression cost prediction, standard library only |
+| `app.py` | web server and JSON API (`/api/audit`, `/api/anomalies`, `/api/predict-cost`) |
 | `test_auditor.py` | unit tests for parsing, geometry, audit rules and reports |
+| `test_ml.py` | unit and endpoint tests for the anomaly and cost models |
+| `test_app.py` | endpoint tests for the web server |
 | `sample.dxf` | sample drawing with walls, fixtures, labels and blocks |
 | `floor_plan.txt` | sample floor-plan dimensions |
 | `dashboard.html` | standalone offline blueprint-style dashboard (plan, flags, editable BOQ) |
@@ -223,3 +342,6 @@ enclosure, two points, two door inserts and one window insert.
   but are not matched to room names.
 - Areas from circles, arcs and closed polylines are summed per entity
   type, so overlapping shapes are not unioned.
+- Cost predictions come from bundled synthetic training records and
+  anomaly flags are statistical prompts to re-check a value; see
+  "Model limitations" above.
