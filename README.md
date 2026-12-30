@@ -5,6 +5,51 @@ floor-plan dimension list, builds a bill of quantities (BOQ) from the
 drawing, works out room areas and perimeters, and flags rooms whose stated
 dimensions disagree between the two sources.
 
+## Quickstart
+
+Clone, then run the web app (Python 3.10+, no packages to install):
+
+```bash
+python3 app.py
+# open http://127.0.0.1:8000
+```
+
+The page serves the dashboard with a live audit panel prefilled with the
+bundled sample. Paste your own ASCII DXF text and plan dimensions there,
+or call the JSON API:
+
+```bash
+curl http://127.0.0.1:8000/api/health
+curl http://127.0.0.1:8000/api/sample
+curl -X POST http://127.0.0.1:8000/api/audit \
+  -H 'Content-Type: application/json' \
+  -d '{"use_sample": true}'
+```
+
+For real input, send `dxf_text` with the text of an ASCII DXF file and
+either `plan_text` (lines such as `Kitchen: 10x11 ft`) or structured
+`plan_dimensions`:
+
+```json
+{
+  "dxf_text": "0\nSECTION\n2\nENTITIES\n...",
+  "plan_dimensions": [
+    {"name": "Kitchen", "width": 10, "height": 11, "unit": "ft"}
+  ],
+  "tolerance_m": 0.01
+}
+```
+
+With Docker:
+
+```bash
+docker build -t cad-boq-auditor .
+docker run --rm -p 8000:8000 cad-boq-auditor
+```
+
+Set `HOST` or `PORT` to change the bind address. Run the tests with
+`python3 -m unittest -v`.
+
 Typical use: a plan note says the kitchen is 10x11 ft while the drawing
 label says 10x12 ft. The auditor reports both values, rates how serious
 the disagreement is, and totals the quantities that estimating or checking
