@@ -345,3 +345,9 @@ enclosure, two points, two door inserts and one window insert.
 - Cost predictions come from bundled synthetic training records and
   anomaly flags are statistical prompts to re-check a value; see
   "Model limitations" above.
+
+## Production readiness
+
+Live-wired MVP: `python3 app.py` serves the dashboard, `GET /health` returns `{"status": "ok"}`, and the dashboard calls the real local `/api/*` endpoints. Configuration uses `HOST` and `PORT` (see `.env.example`). Requests have size limits, errors are returned as JSON without tracebacks, and HTTP logs are structured JSON.
+
+Enterprise production blockers: Binary DWG/PDF OCR, a drawing-management database, authentication/SSO, object storage and estimator rate-master integration are external setup.

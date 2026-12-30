@@ -18,6 +18,7 @@ from area, rooms, floors, bathrooms and finish quality.
 """
 
 import json
+import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +31,8 @@ BASE_DIR = Path(__file__).resolve().parent
 DASHBOARD = BASE_DIR / "dashboard.html"
 SAMPLE_DXF = BASE_DIR / "sample.dxf"
 SAMPLE_PLAN = BASE_DIR / "floor_plan.txt"
+LOGGER = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(message)s")
 MAX_BODY_BYTES = 2 * 1024 * 1024
 
 LIVE_PANEL = """
@@ -139,9 +142,8 @@ def read_sample():
 class Handler(BaseHTTPRequestHandler):
     server_version = "CadBoqAuditor/1.0"
 
-    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
-        if os.environ.get("APP_DEBUG"):
-            super().log_message(format, *args)
+    def log_message(self, format, *args):  # noqa: A002
+        LOGGER.info(json.dumps({"event": "http", "client": self.client_address[0], "message": format % args}))
 
     def _send(self, status, body, content_type):
         if isinstance(body, str):
@@ -175,7 +177,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY_BYTES:
+        if length < 0 or length > MAX_BODY_BYTES:
             raise ValueError("request body is too large")
         raw = self.rfile.read(length) if length else b"{}"
         if not raw.strip():
@@ -185,11 +187,23 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return payload
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            LOGGER.exception(json.dumps({"event": "unhandled_error"}))
+            try:
+                self._send_json(500, {"error": "internal server error"})
+            except Exception:
+                pass
+
     def do_GET(self):
         path = urlparse(self.path).path
         if path in ("/", "/dashboard.html"):
             self._send_dashboard()
-        elif path == "/api/health":
+        elif path in ("/health", "/api/health"):
             self._send_json(
                 200, {"status": "ok", "service": "cad-boq-auditor"}
             )
